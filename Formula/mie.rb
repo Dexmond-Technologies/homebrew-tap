@@ -1,3 +1,6 @@
+require "digest"
+require "json"
+
 class Mie < Formula
   desc "Local C++20 malware inspection engine with confined per-file scanning worker"
   homepage "https://github.com/Dexmond-Technologies/MIE"
@@ -54,9 +57,31 @@ class Mie < Formula
     libexec.install "build/mie", "build/mie-service", "build/mie-worker"
 
     pins = JSON.parse((buildpath/"build/generated/data_pins.json").read)
+    data_root = (libexec/"data").expand_path
+    build_root = buildpath.expand_path
     pins.each do |pin|
-      src = buildpath/pin.fetch("source")
-      dst = libexec/"data"/pin.fetch("path")
+      src_rel = pin.fetch("source").to_s
+      dst_rel = pin.fetch("path").to_s
+      if src_rel.empty? || dst_rel.empty? ||
+         Pathname.new(src_rel).absolute? || Pathname.new(dst_rel).absolute? ||
+         src_rel.split(%r{[\\/]}).include?("..") || dst_rel.split(%r{[\\/]}).include?("..")
+        odie "Disallowed path in data_pins.json: source=#{src_rel.inspect}, path=#{dst_rel.inspect}"
+      end
+
+      src = (build_root/src_rel).expand_path
+      dst = (data_root/dst_rel).expand_path
+      unless src.to_s.start_with?("#{build_root}/") && dst.to_s.start_with?("#{data_root}/")
+        odie "Path traversal rejected in data_pins.json: source=#{src_rel.inspect}, path=#{dst_rel.inspect}"
+      end
+
+      expected_sha = pin["sha256"]
+      if expected_sha && !expected_sha.to_s.empty?
+        actual_sha = Digest::SHA256.file(src).hexdigest
+        unless actual_sha.casecmp?(expected_sha.to_s)
+          odie "SHA-256 mismatch for #{src_rel}: expected #{expected_sha}, got #{actual_sha}"
+        end
+      end
+
       dst.dirname.mkpath
       cp src, dst
     end
@@ -81,7 +106,7 @@ class Mie < Formula
   end
 
   test do
-    assert_match "1.1.0", shell_output("#{bin}/mie version")
+    assert_match "1.1.0", Utils.safe_popen_read(bin/"mie", "version")
 
     run_dir = testpath/"run"
     run_dir.mkpath
@@ -104,11 +129,26 @@ class Mie < Formula
         sleep 0.25
       end
 
-      output = shell_output("#{bin}/mie --endpoint #{endpoint} --json scan #{clean_file}")
+      output = Utils.safe_popen_read(bin/"mie", "--endpoint", endpoint.to_s, "--json", "scan", clean_file.to_s)
       assert_match '"verdict":"CLEAN"', output.delete(" \n")
     ensure
       system(bin/"mie", "--endpoint", endpoint.to_s, "shutdown", out: File::NULL, err: File::NULL)
-      Process.wait(pid)
+      exited = false
+      20.times do
+        if Process.waitpid(pid, Process::WNOHANG)
+          exited = true
+          break
+        end
+        sleep 0.25
+      end
+      unless exited
+        Process.kill("TERM", pid) rescue nil
+        sleep 0.5
+        unless (Process.waitpid(pid, Process::WNOHANG) rescue true)
+          Process.kill("KILL", pid) rescue nil
+          Process.waitpid(pid) rescue nil
+        end
+      end
     end
   end
 end
